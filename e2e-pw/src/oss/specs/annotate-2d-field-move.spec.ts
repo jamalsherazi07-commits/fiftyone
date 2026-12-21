@@ -1,0 +1,185 @@
+/**
+ * Copyright 2017-2026, Voxel51, Inc.
+ *
+ * Moving a 2D label between same-type fields (`detections`, `predictions`)
+ * through the edit-form field dropdown, one engine transaction that re-homes
+ * the label, undoes/redoes, and persists. Assertions are relative to the
+ * label's current field so the serial tests don't depend on each other's end
+ * state.
+ */
+import { expect, Page, test as base } from "src/oss/fixtures";
+import { ModalPom } from "src/oss/poms/modal";
+import { getUniqueDatasetNameWithPrefix } from "src/oss/utils";
+import { EventUtils } from "src/shared/event-utils";
+import type { AbstractFiftyoneLoader } from "src/shared/abstract-loader";
+import type { LabelSchema } from "src/shared/dataset-factory";
+
+const datasetName = getUniqueDatasetNameWithPrefix("annotate-2d-field-move");
+
+/** Fixed ObjectId addressing the single sample (so we can deep-link the modal). */
+const id = "000000000000000000000000";
+
+const FIELDS = ["detections", "predictions"] as const;
+const otherField = (current: string) =>
+  FIELDS.find((f) => f !== current) ?? FIELDS[0];
+
+const isSamplePatch = (method: string) =>
+  ["POST", "PATCH", "PUT"].includes(method);
+
+const test = base.extend<{ modal: ModalPom }>({
+  modal: async ({ page, eventUtils }, use) => {
+    await use(new ModalPom(page, eventUtils));
+  },
+});
+
+test.beforeAll(async ({ datasetFactory, foWebServer }) => {
+  await foWebServer.startWebServer();
+  await datasetFactory.createDataset({
+    datasetName,
+    imageOptions: { fillColor: "white", width: 640, height: 480 },
+    schema: { detections: "Detections", predictions: "Detections" },
+    withSampleData: (_, { createId }) => ({
+      detections: {
+        detections: [
+          { _id: createId(), label: "cat", bounding_box: [0.4, 0.4, 0.2, 0.2] },
+        ],
+      },
+    }),
+    // Both fields share a schema so the destination dropdown offers the other one.
+    labelSchemas: Object.fromEntries(
+      FIELDS.map((field): [string, LabelSchema] => [
+        field,
+        {
+          type: "detections",
+          classes: ["cat", "dog"],
+          attributes: [],
+          component: "dropdown",
+        },
+      ]),
+    ),
+  });
+});
+
+test.afterAll(async ({ foWebServer }) => {
+  await foWebServer.stopWebServer();
+});
+
+test.beforeEach(async ({ fiftyoneLoader, modal, page }) => {
+  await fiftyoneLoader.waitUntilGridVisible(page, datasetName, {
+    searchParams: new URLSearchParams({ id }),
+    modalSample: "loaded",
+  });
+  await modal.assert.isOpen();
+  await modal.afterLighterReady(() => modal.sidebar.switchMode("annotate"));
+});
+
+/**
+ * Re-select the label and return to a form-open state. A field move (and an
+ * undo of one) deletes + re-adds the label under the destination field, which
+ * drops the selection anchor and closes the form — so the destination field
+ * must be read from a fresh selection, not the stale form.
+ */
+const reselect = async (modal: ModalPom, label = "cat") => {
+  await modal.sidebar.annotate.selectActiveLabel(label, 0);
+};
+
+/**
+ * Open the dataset in a fresh browser context (no shared client cache, single
+ * clean load — a true server round-trip) and run `verify` against an
+ * annotate-mode modal there. See ANNOTATION_E2E_TEST_NOTES.md "persistence
+ * pattern".
+ */
+const inFreshContext = async (
+  openFreshPage: () => Promise<Page>,
+  fiftyoneLoader: AbstractFiftyoneLoader,
+  verify: (modal: ModalPom) => Promise<void>,
+) => {
+  const freshPage = await openFreshPage();
+
+  await fiftyoneLoader.waitUntilGridVisible(freshPage, datasetName, {
+    searchParams: new URLSearchParams({ id }),
+    modalSample: "loaded",
+  });
+  const freshModal = new ModalPom(freshPage, new EventUtils(freshPage));
+  await freshModal.afterLighterReady(() =>
+    freshModal.sidebar.switchMode("annotate"),
+  );
+
+  await verify(freshModal);
+};
+
+test.describe.serial("2D annotation field move", () => {
+  test("moving a label between fields re-homes it in one patch and round-trips through undo/redo", async ({
+    modal,
+    page,
+  }) => {
+    await reselect(modal);
+
+    // The seeded label starts in `detections`; move it to the other field.
+    const from = await modal.sidebar.edit.getCurrentField();
+    const to = otherField(from);
+    expect(from).toBe("detections");
+
+    // Count sample patches from a CLEAN baseline (selection doesn't dirty), so
+    // the single engine transaction should be the only one that hits the wire.
+    let patches = 0;
+    const countPatch = (r: {
+      url(): string;
+      request(): { method(): string };
+    }) => {
+      if (/\/sample\//.test(r.url()) && isSamplePatch(r.request().method())) {
+        patches += 1;
+      }
+    };
+    page.on("response", countPatch);
+
+    try {
+      await modal.sidebar.annotate.afterSave(() =>
+        modal.sidebar.edit.moveFieldTo(to),
+      );
+
+      // The move deselected the label; re-select to read its new home.
+      await reselect(modal);
+      await modal.sidebar.edit.assert.currentField(to);
+
+      // One transaction → exactly one autosave patch (empty ticks are filtered).
+      expect(patches).toBe(1);
+    } finally {
+      page.off("response", countPatch);
+    }
+
+    // Undo returns the label to its source field; redo re-applies the move.
+    await modal.sidebar.edit.assert.undoIsEnabled();
+    await modal.sidebar.edit.undo();
+    await reselect(modal);
+    await modal.sidebar.edit.assert.currentField(from);
+
+    await modal.sidebar.edit.assert.redoIsEnabled();
+    await modal.sidebar.edit.redo();
+    await reselect(modal);
+    await modal.sidebar.edit.assert.currentField(to);
+  });
+
+  test("a field move persists across a fresh load", async ({
+    fiftyoneLoader,
+    modal,
+    openFreshPage,
+  }) => {
+    await reselect(modal);
+
+    const from = await modal.sidebar.edit.getCurrentField();
+    const to = otherField(from);
+
+    await modal.sidebar.annotate.afterSave(() =>
+      modal.sidebar.edit.moveFieldTo(to),
+    );
+
+    await reselect(modal);
+    await modal.sidebar.edit.assert.currentField(to);
+
+    await inFreshContext(openFreshPage, fiftyoneLoader, async (freshModal) => {
+      await freshModal.sidebar.annotate.selectActiveLabel("cat", 0);
+      await freshModal.sidebar.edit.assert.currentField(to);
+    });
+  });
+});

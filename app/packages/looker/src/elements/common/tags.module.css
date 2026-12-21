@@ -1,0 +1,45 @@
+/**
+ * Copyright 2017-2026, Voxel51, Inc.
+ */
+
+.lookerTags {
+  position: absolute;
+  /* Set by the grid on video tiles to the height of the timeline footer pinned
+     to the tile bottom, so the tags sit above it; 0 when nothing renders
+     there. */
+  bottom: var(--tile-lanes-height, 0px);
+  max-height: calc(100% - var(--tile-lanes-height, 0px));
+  overflow-y: auto;
+  scrollbar-width: none;
+  width: 100%;
+  pointer-events: none;
+  font-size: 14px;
+  line-height: 12px;
+}
+
+.lookerTags::-webkit-scrollbar {
+  width: 0px;
+  background: transparent;
+  display: none;
+}
+
+.lookerTags::-webkit-scrollbar-thumb {
+  width: 0px;
+  display: none;
+}
+
+.lookerTags > div {
+  display: inline-block;
+  box-sizing: content-box;
+  padding: 2px;
+  border-radius: 3px;
+  font-weight: bold;
+  text-align: center;
+  vertical-align: bottom;
+  white-space: nowrap;
+  pointer-events: auto;
+  max-width: calc(100% - 8px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

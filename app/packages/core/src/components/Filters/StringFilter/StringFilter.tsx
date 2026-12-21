@@ -1,0 +1,155 @@
+import { Selector, useTheme } from "@fiftyone/components";
+import * as fos from "@fiftyone/state";
+import { COLOR_BY } from "@fiftyone/utilities";
+import React from "react";
+import type { RecoilState } from "recoil";
+import { useRecoilValue } from "recoil";
+import styled from "styled-components";
+import FieldLabelAndInfo from "../../FieldLabelAndInfo";
+import { isInKeypointsField } from "../state";
+import useIncompleteResults from "../use-incomplete-results";
+import useLabelAttributeIcon from "../use-label-attribute-icon";
+import useQueryPerformanceIcon from "../use-query-performance-icon";
+import useQueryPerformanceTimeout from "../use-query-performance-timeout";
+import Checkboxes from "./Checkboxes";
+import CategoricalFilterContainer from "./Container";
+import ResultComponent from "./Result";
+import useOnSelect from "./useOnSelect";
+import type { ResultsAtom } from "./useSelected";
+import useSelected from "./useSelected";
+
+const NamedStringFilterHeader = styled.div`
+  display: flex;
+  justify-content: space-between;
+  text-overflow: ellipsis;
+  align-items: center;
+`;
+
+interface Props {
+  color: string;
+  excludeAtom: RecoilState<boolean>; // toggles select or exclude
+  isMatchingAtom: RecoilState<boolean>; // toggles match or filter
+  modal: boolean;
+  path: string;
+  named?: boolean;
+  resultsAtom: ResultsAtom;
+  selectedAtom: RecoilState<(string | null)[]>;
+}
+
+const useName = (path: string) => {
+  let name = path.split(".").slice(-1)[0];
+  name = path.startsWith("tags")
+    ? "sample tag"
+    : path.startsWith("_label_tags")
+      ? "label tag"
+      : path.startsWith("_temporal_tags")
+        ? "temporal tag"
+        : name;
+
+  return name;
+};
+
+const StringFilter = ({
+  color,
+  excludeAtom,
+  isMatchingAtom,
+  modal,
+  named = true,
+  path,
+  resultsAtom,
+  selectedAtom,
+}: Props) => {
+  const name = useName(path);
+  const schemeColor = fos.useValueColor(path);
+  const coloringBy = useRecoilValue(fos.colorScheme).colorBy;
+  // Coloring by field leaves the dot on the color the entry passed down: an
+  // entry colors every row under it the same, and a nested path can resolve to
+  // a different field color than its own entry does.
+  const valueColor = coloringBy === COLOR_BY.VALUE ? schemeColor : undefined;
+  const isFilterMode = useRecoilValue(fos.isSidebarFilterMode);
+  const field = useRecoilValue(fos.field(path));
+  const { results, showSearch, useSearch } = useSelected(
+    modal,
+    path,
+    resultsAtom,
+  );
+  const onSelect = useOnSelect(modal, path, selectedAtom);
+  const skeleton =
+    useRecoilValue(isInKeypointsField(path)) && name === "points";
+  const theme = useTheme();
+
+  const footer = useIncompleteResults(path);
+  const icon = useQueryPerformanceIcon(modal, named, path, color);
+  const attributeIcon = useLabelAttributeIcon(modal, named, path, color);
+  const queryPerformance = useRecoilValue(fos.queryPerformance);
+  if (named && (!queryPerformance || modal) && !results?.count) {
+    return null;
+  }
+
+  return (
+    <CategoricalFilterContainer
+      path={path}
+      heading={
+        named &&
+        field && (
+          <FieldLabelAndInfo
+            nested
+            field={field}
+            color={color}
+            template={({ label, hoverTarget }) => (
+              <NamedStringFilterHeader>
+                <span ref={hoverTarget}>{label}</span>
+                <span style={{ alignItems: "center", display: "flex" }}>
+                  {icon}
+                  {attributeIcon}
+                </span>
+              </NamedStringFilterHeader>
+            )}
+          />
+        )
+      }
+    >
+      {showSearch && !skeleton && (
+        <Selector
+          useSearch={useSearch}
+          placeholder={`+ ${
+            isFilterMode ? "filter" : "set visibility"
+          } by ${name}`}
+          cy={`sidebar-search-${path}`}
+          component={ResultComponent}
+          onSelect={onSelect}
+          inputStyle={{
+            color: theme.text.secondary,
+            fontSize: "1rem",
+            width: "100%",
+          }}
+          footer={footer}
+          containerStyle={{ borderBottomColor: color, zIndex: 1000 }}
+          toKey={(value) => String(value.value)}
+          id={path}
+          DuringSuspense={withQueryPerformanceTimeout(modal, path)}
+        />
+      )}
+      <Checkboxes
+        color={color}
+        resultColor={valueColor}
+        excludeAtom={excludeAtom}
+        modal={modal}
+        isMatchingAtom={isMatchingAtom}
+        path={path}
+        results={results?.results || null}
+        selectedAtom={selectedAtom}
+        skeleton={skeleton}
+      />
+    </CategoricalFilterContainer>
+  );
+};
+
+const withQueryPerformanceTimeout = (modal: boolean, path: string) => {
+  return ({ children }: React.PropsWithChildren) => {
+    useQueryPerformanceTimeout(modal, path);
+    return <>{children}</>;
+  };
+};
+
+export default StringFilter;

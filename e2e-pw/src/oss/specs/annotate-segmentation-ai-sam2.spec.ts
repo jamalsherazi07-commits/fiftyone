@@ -1,0 +1,115 @@
+/**
+ * Copyright 2017-2026, Voxel51, Inc.
+ *
+ * AI-assisted segmentation (SAM2) round-trip: pick the AI tool, place a
+ * positive point, let the mocked worker return a deterministic mask, await its
+ * autosave, and verify from a fresh browser context that the persisted
+ * detection renders a non-empty mask. The mock is served in place of the
+ * worker script, so no weights download and no inference runs.
+ */
+
+import { expect, test as base } from "src/oss/fixtures";
+import { ModalPom } from "src/oss/poms/modal";
+import { getUniqueDatasetNameWithPrefix } from "src/oss/utils";
+import type { LabelSchema } from "src/shared/dataset-factory";
+import { EventUtils } from "src/shared/event-utils";
+import { installSam2MockWorker } from "src/shared/sam2-mock-worker";
+
+const datasetName = getUniqueDatasetNameWithPrefix(
+  "smoke-annotate-segmentation-ai",
+);
+
+const test = base.extend<{
+  modal: ModalPom;
+}>({
+  modal: async ({ page, eventUtils }, use) => {
+    await use(new ModalPom(page, eventUtils));
+  },
+});
+
+// Minimal Detections schema — the mock worker creates the mask at runtime;
+// the schema only needs to declare the field type and available classes.
+const schema: LabelSchema = {
+  type: "detections",
+  classes: ["cat"],
+  attributes: [],
+  component: "dropdown",
+};
+
+test.beforeAll(async ({ datasetFactory, foWebServer }) => {
+  await foWebServer.startWebServer();
+  await datasetFactory.createDataset({
+    datasetName,
+    imageOptions: { fillColor: "white", width: 640, height: 480 },
+    schema: {
+      instances: "Detections",
+    },
+    labelSchemas: {
+      instances: schema,
+    },
+  });
+});
+
+test.afterAll(async ({ foWebServer }) => {
+  await foWebServer.stopWebServer();
+});
+
+const sampleId = "000000000000000000000000";
+
+test.beforeEach(async ({ page, fiftyoneLoader }) => {
+  await installSam2MockWorker(page);
+  await fiftyoneLoader.waitUntilGridVisible(page, datasetName, {
+    searchParams: new URLSearchParams({ id: sampleId }),
+  });
+});
+
+test.describe.serial("segmentation AI (SAM2) round-trip", () => {
+  test("placing a positive point persists a Detection with a mask", async ({
+    fiftyoneLoader,
+    modal,
+    openFreshPage,
+  }) => {
+    // ── 1. Enter annotate → segmentation → AI ───────────────────────────────
+    await modal.afterLighterReady(() => modal.sidebar.switchMode("annotate"));
+
+    await modal.sidebar.annotate.segmentationMode();
+    await modal.sidebar.annotate.assert.segmentationModeIsActive();
+
+    await modal.sidebar.annotate.pickTool("AI");
+    await modal.sidebar.annotate.assert.toolIsActive("AI");
+
+    // ── 2. Place a positive point — inference auto-fires on context change ──
+    // inference runs in a worker: settlement alone reads "settled" before
+    // the label exists, so wait on the save that carries it
+    // ── 3. Wait for the inferred detection to persist ───────────────────────
+    await modal.sidebar.annotate.afterSave(() =>
+      modal.sampleCanvas.click(0.5, 0.5),
+    );
+
+    // The inferred detection is left selected; the create toolbar is hidden
+    // while editing, so exit via the edit form rather than the toolbar.
+    await modal.sidebar.edit.exitToList();
+
+    // ── 4. A fresh browser context must show the persisted Detection ────────
+    const freshPage = await openFreshPage();
+    await installSam2MockWorker(freshPage);
+    await fiftyoneLoader.waitUntilGridVisible(freshPage, datasetName, {
+      searchParams: new URLSearchParams({ id: sampleId }),
+      modalSample: "loaded",
+    });
+    const fresh = new ModalPom(freshPage, new EventUtils(freshPage));
+    await fresh.afterLighterReady(() =>
+      fresh.sidebar.annotate.afterLabelList(() =>
+        fresh.sidebar.switchMode("annotate"),
+      ),
+    );
+    const rows = fresh.sidebar.annotate.labelRowsFor("instances");
+    expect(await rows.count()).toBe(1);
+
+    // the mock worker answers with an 8x8 all-foreground mask at box
+    // {0.4, 0.4, 0.2, 0.2}; that is what the fresh canvas must render
+    await rows.click();
+    await fresh.sidebar.edit.assert.hasMaskPreview();
+    await fresh.sampleCanvas.assert.hasMediaScreenshot("seg-ai-persisted.png");
+  });
+});

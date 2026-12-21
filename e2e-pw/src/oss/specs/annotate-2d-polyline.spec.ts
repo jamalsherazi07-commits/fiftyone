@@ -1,0 +1,213 @@
+/**
+ * Copyright 2017-2026, Voxel51, Inc.
+ *
+ * Creating and deleting a 2D polyline on the image surface: polyline-mode
+ * vertex clicks self-create a Polyline, class assignment commits it and
+ * persists across a fresh browser context, and its delete undoes. The same
+ * `usePolylineMode` creation handler as video runs here on the Lighter canvas.
+ */
+import { Page, test as base } from "src/oss/fixtures";
+import { ModalPom } from "src/oss/poms/modal";
+import { getUniqueDatasetNameWithPrefix } from "src/oss/utils";
+import { EventUtils } from "src/shared/event-utils";
+import type { AbstractFiftyoneLoader } from "src/shared/abstract-loader";
+
+const datasetName = getUniqueDatasetNameWithPrefix("annotate-2d-polyline");
+
+/** Fixed ObjectId addressing the single sample (so we can deep-link the modal). */
+const id = "000000000000000000000000";
+
+/** A closed-ish triangle of container-relative [0,1] vertices. */
+const TRIANGLE: Array<[number, number]> = [
+  [0.35, 0.35],
+  [0.6, 0.35],
+  [0.48, 0.6],
+];
+
+/** A second triangle, offset so it doesn't overlap {@link TRIANGLE}. */
+const TRIANGLE_2: Array<[number, number]> = TRIANGLE.map(([x, y]) => [
+  x + 0.25,
+  y + 0.25,
+]);
+
+const test = base.extend<{ modal: ModalPom }>({
+  modal: async ({ page, eventUtils }, use) => {
+    await use(new ModalPom(page, eventUtils));
+  },
+});
+
+/** Click each vertex on the image canvas (polyline mode must be active). */
+const drawPolyline = async (
+  modal: ModalPom,
+  vertices: Array<[number, number]>,
+) => {
+  for (const [x, y] of vertices) {
+    await modal.sampleCanvas.click(x, y);
+  }
+};
+
+const inFreshContext = async (
+  openFreshPage: () => Promise<Page>,
+  fiftyoneLoader: AbstractFiftyoneLoader,
+  verify: (modal: ModalPom) => Promise<void>,
+) => {
+  const freshPage = await openFreshPage();
+  await fiftyoneLoader.waitUntilGridVisible(freshPage, datasetName, {
+    searchParams: new URLSearchParams({ id }),
+    modalSample: "loaded",
+  });
+  const freshModal = new ModalPom(freshPage, new EventUtils(freshPage));
+  await freshModal.afterLighterReady(() =>
+    freshModal.sidebar.switchMode("annotate"),
+  );
+  await verify(freshModal);
+};
+
+test.beforeAll(async ({ foWebServer }) => {
+  await foWebServer.startWebServer();
+});
+
+test.afterAll(async ({ foWebServer }) => {
+  await foWebServer.stopWebServer();
+});
+
+test.describe.serial("2D annotation polyline", () => {
+  test.beforeEach(async ({ datasetFactory, fiftyoneLoader, modal, page }) => {
+    // a fresh dataset per test so each serial test starts from zero polylines
+    await datasetFactory.createDataset({
+      datasetName,
+      imageOptions: { fillColor: "white", width: 640, height: 480 },
+      schema: {
+        polylines: "Polylines",
+        "polylines.polylines.index": "IntField",
+        // the exit-cadence test follows a polyline with a brush stroke, which
+        // opens a mask detection
+        detections: "Detections",
+      },
+      labelSchemas: {
+        polylines: {
+          type: "polylines",
+          classes: ["lane", "curb"],
+          attributes: [],
+          component: "dropdown",
+        },
+        detections: {
+          type: "detections",
+          classes: ["cat"],
+          attributes: [],
+          component: "dropdown",
+        },
+      },
+    });
+    await fiftyoneLoader.waitUntilGridVisible(page, datasetName, {
+      searchParams: new URLSearchParams({ id }),
+      modalSample: "loaded",
+    });
+    await modal.assert.isOpen();
+    await modal.afterLighterReady(() => modal.sidebar.switchMode("annotate"));
+  });
+
+  test("drawing a polyline creates a labeled polyline that persists", async ({
+    openFreshPage,
+    fiftyoneLoader,
+    modal,
+  }) => {
+    await modal.sidebar.annotate.polylineMode();
+    await drawPolyline(modal, TRIANGLE);
+
+    // the freshly-drawn polyline opens its edit form; assigning a class commits.
+    await modal.sidebar.annotate.afterSave(() =>
+      modal.sidebar.edit.selectFieldChoice("label", "lane"),
+    );
+    await modal.sidebar.edit.assert.verifyFieldValue("label", "lane");
+
+    // true round-trip: the labeled polyline is the one active label and reads
+    // back its class.
+    await inFreshContext(openFreshPage, fiftyoneLoader, async (freshModal) => {
+      await freshModal.sidebar.annotate.assert.hasActiveLabelsCount(1);
+      await freshModal.sidebar.annotate.selectActiveLabel("lane", 0);
+      await freshModal.sidebar.edit.assert.verifyFieldValue("label", "lane");
+    });
+  });
+
+  test("right-click closes the polyline but keeps the tool armed; a second right-click returns to Select", async ({
+    modal,
+  }) => {
+    await modal.sidebar.annotate.polylineMode();
+    await drawPolyline(modal, TRIANGLE);
+    await modal.sidebar.edit.assert.isOpen();
+
+    // tier 2: the open polyline closes, polyline mode stays armed
+    await modal.sampleCanvas.rightClick(0.85, 0.85);
+    await modal.sidebar.edit.assert.isClosed();
+    await modal.sidebar.annotate.assert.polylineModeIsActive();
+
+    // the next click starts a NEW polyline, not the one just closed
+    await drawPolyline(modal, TRIANGLE_2);
+    await modal.sidebar.edit.assert.isOpen();
+    await modal.sampleCanvas.rightClick(0.85, 0.85);
+    await modal.sidebar.edit.assert.isClosed();
+    await modal.sidebar.annotate.assert.polylineModeIsActive();
+    await modal.sidebar.annotate.assert.hasActiveLabelsCount(2);
+
+    // tier 3: nothing open, so right-click leaves the mode for Select
+    await modal.sampleCanvas.rightClick(0.85, 0.85);
+    await modal.sidebar.annotate.assert.polylineModeIsActive(false);
+    await modal.sidebar.annotate.assert.selectIsActive();
+  });
+
+  test("backing out of a polyline edit returns to Select and releases the draw", async ({
+    modal,
+  }) => {
+    await modal.sidebar.annotate.polylineMode();
+    await drawPolyline(modal, TRIANGLE);
+    await modal.sidebar.edit.assert.isOpen();
+
+    // Back closes the form AND leaves polyline mode, exactly like the Select
+    // tool — it used to leave the polyline tool armed.
+    await modal.sidebar.edit.exitToList();
+    await modal.sidebar.annotate.assert.selectIsActive();
+    await modal.sidebar.annotate.assert.polylineModeIsActive(false);
+
+    // The draw must not linger as the scene's selection either: a brush stroke
+    // right after used to read that stale selection as "editing" and painted
+    // nothing, so this stroke has to open a fresh mask detection.
+    await modal.sidebar.annotate.segmentationMode();
+    await modal.sidebar.annotate.pickTool("Brush");
+    await modal.sampleCanvas.drag(0.8, 0.8, 0.85, 0.85);
+    await modal.sidebar.edit.assert.isOpen();
+    await modal.sidebar.annotate.assert.segmentationModeIsActive();
+  });
+
+  test("a polyline can be deleted and the deletion is undoable", async ({
+    modal,
+  }) => {
+    const annotate = modal.sidebar.annotate;
+    await annotate.polylineMode();
+    await drawPolyline(modal, TRIANGLE);
+
+    await annotate.afterSave(() =>
+      modal.sidebar.edit.selectFieldChoice("label", "lane"),
+    );
+
+    // exit to the list so the label is counted (the actively-edited label
+    // isn't listed in the Labels group while its form is open).
+    await annotate.afterLabelList(() => modal.sidebar.edit.exitToList());
+    await annotate.assert.hasActiveLabelsCount(1);
+
+    // re-select and delete it; the list comes back without it
+    await annotate.afterEditing(() => annotate.selectActiveLabel("lane", 0));
+    await annotate.afterLabelList(() =>
+      annotate.afterSave(() => modal.sidebar.edit.deleteLabel()),
+    );
+    await annotate.assert.hasActiveLabelsCount(0);
+
+    // delete is one undoable engine unit (the undo control lives in the
+    // list-level actions bar, so it's reachable after the form exits).
+    await modal.sidebar.edit.assert.undoIsEnabled();
+    await annotate.afterLabelList(() =>
+      annotate.afterSave(() => modal.sidebar.edit.undo()),
+    );
+    await annotate.assert.hasActiveLabelsCount(1);
+  });
+});

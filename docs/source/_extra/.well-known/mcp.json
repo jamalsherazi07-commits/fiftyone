@@ -1,0 +1,20 @@
+{
+    "description": "Voxel51 Agent Gateway, a remote MCP server for working with Voxel51 datasets. See https://docs.voxel51.com/agents/using_agents.html for full setup instructions.",
+    "servers": [
+        {
+            "name": "com.voxel51/agent-gateway",
+            "description": "Run Voxel51 operators on your datasets with your own account permissions: search operators, read their schemas, execute them and track background runs.",
+            "repository": {
+                "url": "https://github.com/voxel51/voxel51-skills",
+                "source": "github"
+            },
+            "remotes": [
+                {
+                    "type": "streamable-http",
+                    "url": "https://app.voxel51.com/api/proxy/fiftyone-teams/mcp"
+                }
+            ],
+            "documentation": "https://docs.voxel51.com/agents/using_agents.html"
+        }
+    ]
+}
